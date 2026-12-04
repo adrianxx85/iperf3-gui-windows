@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="Iperf3Gui.Tests/Iperf3Gui.Tests.csproj" />
+  <Project Path="Iperf3Gui/Iperf3Gui.csproj" />
+</Solution>

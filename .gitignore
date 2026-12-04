@@ -1,0 +1,15 @@
+# Build-Ausgaben
+bin/
+obj/
+publish/
+dist/
+
+# IDE
+.vs/
+.vscode/
+*.user
+*.suo
+
+# Vom Build geladenes iperf3 (installer\fetch-iperf3.ps1)
+installer/payload/
+installer/.cache/
