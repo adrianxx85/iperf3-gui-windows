@@ -68,6 +68,8 @@ Das Projekt hat keine NuGet-Abhängigkeiten. Auch das Diagramm ist selbst gezeic
 
 ## Lizenzen
 
+iperf3 GUI steht unter der [MIT-Lizenz](LICENSE).
+
 iperf3 stammt von ESnet und steht unter der BSD-3-Clause-Lizenz. Die Windows-Builds enthalten `cygwin1.dll` (LGPLv3).
 Beides wird unverändert mitgeliefert. Lizenztexte und Hinweise zum Quellcode liegen im Installationsordner unter `iperf3\Lizenzen`.
 `build.ps1` holt diese Texte beim Bauen (esnet/iperf, SPDX).
