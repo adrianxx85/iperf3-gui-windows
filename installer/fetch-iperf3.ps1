@@ -1,4 +1,4 @@
-﻿# Holt iperf3 für den Installer nach installer\payload\iperf3 (genutzt von build.ps1).
+# Holt iperf3 für den Installer nach installer\payload\iperf3 (genutzt von build.ps1).
 #   fetch-iperf3.ps1                 -> neueste Version
 #   fetch-iperf3.ps1 -Version 3.22.1 -> bestimmte Version
 # Quelle und Prüfung wie in der App (IperfUpdater.cs): github.com/ar51an/iperf3-win-builds, Paket iperf-<tag>-win64.zip,

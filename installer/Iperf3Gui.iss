@@ -1,4 +1,4 @@
-﻿; Installer für iperf3 GUI (Inno Setup 6)
+; Installer für iperf3 GUI (Inno Setup 6)
 ; Bauen: ..\build.ps1  (oder ISCC.exe Iperf3Gui.iss nach dotnet publish)
 ; iperf3 wird nach {app}\iperf3 mitinstalliert (von build.ps1 nach payload\iperf3 geladen, SHA-256 geprüft).
 ; Updates lädt die App ohne Adminrechte nach %LOCALAPPDATA%\Iperf3Gui\iperf3 und nimmt die neuere Kopie.
