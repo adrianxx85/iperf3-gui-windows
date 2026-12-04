@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -8,14 +9,17 @@ namespace Iperf3Gui.Core;
 public sealed class IperfProcess : IDisposable
 {
     readonly Process _process;
-
+    readonly Task _outEof;
+    readonly Task _errEof;
 
     public bool StopRequested { get; private set; }
     public Task<int> Completion { get; }
 
-    IperfProcess(Process process)
+    IperfProcess(Process process, Task outEof, Task errEof)
     {
         _process = process;
+        _outEof = outEof;
+        _errEof = errEof;
         Completion = WaitAsync();
     }
 
@@ -32,24 +36,43 @@ public sealed class IperfProcess : IDisposable
             RedirectStandardInput = true,
             StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8,
-            WorkingDirectory = Path.GetDirectoryName(exe)!,
+            WorkingDirectory = Path.GetDirectoryName(exe) is { Length: > 0 } dir ? dir : Environment.CurrentDirectory,
         };
         foreach (var a in args) start.ArgumentList.Add(a);
 
+        var outEof = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var errEof = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var process = new Process { StartInfo = start, EnableRaisingEvents = true };
-        process.OutputDataReceived += (_, e) => { if (e.Data is not null) stdOut(e.Data); };
-        process.ErrorDataReceived += (_, e) => { if (e.Data is not null) stdErr(e.Data); };
-        if (!process.Start()) throw new InvalidOperationException("iperf3 konnte nicht gestartet werden.");
-        ChildProcessJob.Add(process);
-        process.BeginOutputReadLine();
-        process.BeginErrorReadLine();
-        return new IperfProcess(process);
+        process.OutputDataReceived += (_, e) =>
+        {
+            if (e.Data is null) outEof.TrySetResult();
+            else stdOut(e.Data);
+        };
+        process.ErrorDataReceived += (_, e) =>
+        {
+            if (e.Data is null) errEof.TrySetResult();
+            else stdErr(e.Data);
+        };
+
+        try
+        {
+            if (!process.Start()) throw new InvalidOperationException("iperf3 konnte nicht gestartet werden.");
+            ChildProcessJob.Add(process);
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
+            return new IperfProcess(process, outEof.Task, errEof.Task);
+        }
+        catch
+        {
+            process.Dispose();
+            throw;
+        }
     }
 
     async Task<int> WaitAsync()
     {
-        // Wartet auch darauf, dass stdout/stderr vollständig gelesen sind
-        await _process.WaitForExitAsync().ConfigureAwait(false);
+        // WaitForExitAsync allein garantiert kein EOF für BeginOutputReadLine/BeginErrorReadLine
+        await Task.WhenAll(_process.WaitForExitAsync(), _outEof, _errEof).ConfigureAwait(false);
         return _process.ExitCode;
     }
 
@@ -61,7 +84,7 @@ public sealed class IperfProcess : IDisposable
             if (!_process.HasExited) _process.Kill(entireProcessTree: true);
         }
         catch (InvalidOperationException) { }
-        catch (System.ComponentModel.Win32Exception) { }
+        catch (Win32Exception) { }
     }
 
     public void Dispose() => _process.Dispose();
@@ -76,7 +99,10 @@ internal static class ChildProcessJob
 
     public static void Add(Process process)
     {
-        if (Handle != IntPtr.Zero) AssignProcessToJobObject(Handle, process.Handle);
+        if (Handle == IntPtr.Zero) return;
+        try { AssignProcessToJobObject(Handle, process.Handle); }
+        catch (InvalidOperationException) { }
+        catch (Win32Exception) { }
     }
 
     static IntPtr Create()
@@ -90,7 +116,11 @@ internal static class ChildProcessJob
         try
         {
             Marshal.StructureToPtr(info, ptr, false);
-            SetInformationJobObject(job, 9 /* JobObjectExtendedLimitInformation */, ptr, (uint)size);
+            if (!SetInformationJobObject(job, 9 /* JobObjectExtendedLimitInformation */, ptr, (uint)size))
+            {
+                CloseHandle(job);
+                return IntPtr.Zero;
+            }
         }
         finally { Marshal.FreeHGlobal(ptr); }
         return job;
@@ -136,4 +166,7 @@ internal static class ChildProcessJob
 
     [DllImport("kernel32.dll")]
     static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(IntPtr handle);
 }

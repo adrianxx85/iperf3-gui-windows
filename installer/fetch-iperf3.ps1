@@ -1,4 +1,4 @@
-# Holt iperf3 für den Installer nach installer\payload\iperf3 (genutzt von build.ps1).
+﻿# Holt iperf3 für den Installer nach installer\payload\iperf3 (genutzt von build.ps1).
 #   fetch-iperf3.ps1                 -> neueste Version
 #   fetch-iperf3.ps1 -Version 3.22.1 -> bestimmte Version
 # Quelle und Prüfung wie in der App (IperfUpdater.cs): github.com/ar51an/iperf3-win-builds, Paket iperf-<tag>-win64.zip,
@@ -24,7 +24,7 @@ $asset = $release.assets | Where-Object { $_.name -eq $assetName } | Select-Obje
 if (-not $asset) { throw "Release $tag enthält kein $assetName." }
 if ($asset.digest -notmatch '^sha256:([0-9a-fA-F]{64})$') { throw "GitHub liefert für $assetName keine SHA-256-Prüfsumme." }
 $sha = $Matches[1].ToLowerInvariant()
-if (-not $asset.browser_download_url.StartsWith("https://github.com/$repo/releases/download/")) { throw "Unerwartete Download-Adresse." }
+if (-not $asset.browser_download_url.StartsWith("https://github.com/$repo/releases/download/", [StringComparison]::Ordinal)) { throw "Unerwartete Download-Adresse." }
 
 $zip = Join-Path $cache $assetName
 if (-not (Test-Path $zip) -or (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha) {
@@ -35,15 +35,19 @@ if (-not (Test-Path $zip) -or (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower
     Move-Item "$zip.tmp" $zip -Force
 }
 
-# Nur .exe/.dll aus der Wurzel des Archivs übernehmen
+# Nur .exe/.dll aus der Wurzel (oder einem einzelnen Unterordner) des Archivs übernehmen – konsistent zu IperfUpdater.cs
 if (Test-Path $payload) { Remove-Item $payload -Recurse -Force }
 New-Item -ItemType Directory -Force $payload | Out-Null
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+$seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 try {
     foreach ($entry in $archive.Entries) {
-        if ($entry.FullName -notmatch '^[^/\\]+\.(exe|dll)$') { continue }
-        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $payload $entry.Name))
+        $norm = $entry.FullName -replace '\\', '/'
+        if ($norm.EndsWith('/') -or ($norm -notmatch '^(?:[^./][^/]*/)?[^./][^/]*\.(exe|dll)$')) { continue }
+        $fileName = [IO.Path]::GetFileName($norm)
+        if (-not $seen.Add($fileName)) { throw "$assetName enthält $fileName mehrfach." }
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $payload $fileName), $false)
     }
 } finally { $archive.Dispose() }
 if (-not (Test-Path (Join-Path $payload 'iperf3.exe'))) { throw "$assetName enthält keine iperf3.exe." }

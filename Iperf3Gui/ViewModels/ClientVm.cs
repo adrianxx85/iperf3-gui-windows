@@ -23,6 +23,7 @@ public sealed class ClientVm : ObservableObject
     double? _jitter, _lost;
 
     bool _isRunning;
+    bool? _lastRunIsUdp;
     double _progress, _durationHint = 10;
     string _statusText = "Bereit", _elapsedText = "–";
     string _upValue = "–", _upSub = "", _downValue = "–", _downSub = "", _metricValue = "–", _metricSub = "";
@@ -52,7 +53,8 @@ public sealed class ClientVm : ObservableObject
 
     public string CommandPreview => Options.CommandLine();
     public bool IsUdp => Options.Protocol == Protocol.Udp;
-    public string MetricTitle => IsUdp ? "Jitter · Verlust" : "Retransmits";
+    bool MetricIsUdp => _lastRunIsUdp ?? IsUdp;
+    public string MetricTitle => MetricIsUdp ? "Jitter · Verlust" : "Retransmits";
 
     public bool IsRunning
     {
@@ -81,6 +83,7 @@ public sealed class ClientVm : ObservableObject
     public string? Start()
     {
         if (IsRunning) return null;
+        if (_main.Iperf.IsInstalling) return "iperf3 wird gerade aktualisiert. Bitte kurz warten.";
         var install = _main.Iperf.Install;
         if (install is null) return "iperf3 ist nicht installiert. Bitte im Reiter „iperf3“ herunterladen.";
         if (!install.SupportsJsonStream) return _main.Iperf.VersionWarning;
@@ -93,6 +96,8 @@ public sealed class ClientVm : ObservableObject
 
         var options = Options.Copy();
         options.Host = options.Host.Trim();
+        _lastRunIsUdp = options.Protocol == Protocol.Udp;
+        OnPropertyChanged(nameof(MetricTitle));
         ResetRun(options);
         _result = new TestResult
         {
@@ -119,9 +124,9 @@ public sealed class ClientVm : ObservableObject
         }
 
         IsRunning = true;
-        StatusText = $"Verbinde mit {options.Host}:{options.Port} …";
+        StatusText = $"Verbinde mit {Format.HostPort(options.Host, options.Port)} …";
         _timer.Start();
-        _ = WatchAsync(_process);
+        _ = WatchAsync(_process, dispatcher);
         return null;
     }
 
@@ -134,13 +139,23 @@ public sealed class ClientVm : ObservableObject
 
     public void ClearLog() => LogCleared?.Invoke();
 
-    async Task WatchAsync(IperfProcess process)
+    async Task WatchAsync(IperfProcess process, Dispatcher dispatcher)
     {
         int code;
         try { code = await process.Completion; }
         catch (Exception) { code = -1; }
+        if (dispatcher.HasShutdownStarted)
+        {
+            process.Dispose();
+            return;
+        }
         // Noch eingereihte Ausgabezeilen zuerst verarbeiten
-        await Application.Current.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle);
+        try { await dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle); }
+        catch (TaskCanceledException)
+        {
+            process.Dispose();
+            return;
+        }
         Finish(process, code);
     }
 
@@ -155,6 +170,11 @@ public sealed class ClientVm : ObservableObject
             case StartEvent s:
                 _connectedAt = DateTime.UtcNow;
                 _result.ConnectedTo = s.ConnectedTo;
+                if (s.Protocol is not null)
+                {
+                    _lastRunIsUdp = string.Equals(s.Protocol, "UDP", StringComparison.OrdinalIgnoreCase);
+                    OnPropertyChanged(nameof(MetricTitle));
+                }
                 if (s.Version is not null) Log(s.Version);
                 if (s.ConnectedTo is not null) Log("Verbunden: " + s.ConnectedTo);
                 StatusText = "Test läuft";
@@ -197,7 +217,7 @@ public sealed class ClientVm : ObservableObject
         UpSub = Stats(_up);
         DownSub = Stats(_down);
         UpdateMetric(_retransmits, _jitter, _lost, live: true);
-        Progress = DurationHint > 0 ? Math.Min(1, s.End / DurationHint) : 0;
+        Progress = DurationHint > 0 ? Math.Max(Progress, Math.Min(1, s.End / DurationHint)) : 0;
 
         var parts = new List<string> { $"[{s.Start,6:0.0} – {s.End,6:0.0} s]" };
         if (s.UpBps is not null) parts.Add("↑ " + Format.Bitrate(s.UpBps).PadLeft(14));
@@ -235,7 +255,7 @@ public sealed class ClientVm : ObservableObject
         {
             result.UpBps = _up.Count > 0 ? _up.Average() : null;
             result.DownBps = _down.Count > 0 ? _down.Average() : null;
-            result.Retransmits = Samples.Any(x => x.Retransmits is not null) ? _retransmits : null;
+            result.Retransmits = Samples.Any(x => !x.Omitted && x.Retransmits is not null) ? _retransmits : null;
             result.JitterMs = _jitter;
             result.LostPercent = _lost;
         }
@@ -295,7 +315,7 @@ public sealed class ClientVm : ObservableObject
 
     void UpdateMetric(long? retransmits, double? jitter, double? lost, bool live)
     {
-        if (IsUdp)
+        if (MetricIsUdp)
         {
             MetricValue = Format.Milliseconds(jitter);
             MetricSub = "Verlust " + Format.Percent(lost);

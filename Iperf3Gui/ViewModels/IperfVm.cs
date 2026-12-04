@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using Iperf3Gui.Core;
 
@@ -8,7 +9,7 @@ public sealed class IperfVm(MainVm main) : ObservableObject
 {
     IperfInstall? _install;
     IperfRelease? _latest;
-    bool _isBusy, _isLocating = true;
+    bool _isChecking, _isInstalling, _isLocating = true;
     double _progress;
     string _statusText = "";
     CancellationTokenSource? _cts;
@@ -21,7 +22,7 @@ public sealed class IperfVm(MainVm main) : ObservableObject
             Set(ref _install, value);
             OnPropertyChanged(nameof(IsInstalled), nameof(IsMissing), nameof(VersionText), nameof(PathText), nameof(SourceText),
                 nameof(HeaderText), nameof(UpdateAvailable), nameof(ShowUpdateBanner), nameof(ShowMissingBanner), nameof(BannerText),
-                nameof(InstallButtonText), nameof(VersionWarning), nameof(HasVersionWarning));
+                nameof(InstallButtonText), nameof(VersionWarning), nameof(HasVersionWarning), nameof(CustomPathWarning), nameof(HasCustomPathWarning));
         }
     }
 
@@ -35,17 +36,39 @@ public sealed class IperfVm(MainVm main) : ObservableObject
         }
     }
 
-    public bool IsBusy
+    public bool IsChecking
     {
-        get => _isBusy;
+        get => _isChecking;
         private set
         {
-            Set(ref _isBusy, value);
-            OnPropertyChanged(nameof(CanInstall), nameof(CanCheck), nameof(ShowMissingBanner));
+            if (!Set(ref _isChecking, value)) return;
+            OnBusyChanged();
         }
     }
 
-    public double Progress { get => _progress; private set => Set(ref _progress, value); }
+    public bool IsInstalling
+    {
+        get => _isInstalling;
+        private set
+        {
+            if (!Set(ref _isInstalling, value)) return;
+            OnBusyChanged();
+        }
+    }
+
+    public bool IsBusy => _isChecking || _isInstalling;
+    public bool ProgressIndeterminate => _isChecking || (_isInstalling && _progress <= 0);
+
+    public double Progress
+    {
+        get => _progress;
+        private set
+        {
+            if (!Set(ref _progress, value)) return;
+            OnPropertyChanged(nameof(ProgressIndeterminate));
+        }
+    }
+
     public string StatusText { get => _statusText; private set => Set(ref _statusText, value); }
 
     public bool IsInstalled => Install is not null;
@@ -57,6 +80,10 @@ public sealed class IperfVm(MainVm main) : ObservableObject
     public bool CanInstall => !IsBusy && !main.AnyRunning;
     public bool CanCheck => !IsBusy;
     public bool HasCustomPath => !string.IsNullOrWhiteSpace(main.Settings.CustomIperfPath);
+    public bool HasCustomPathWarning => HasCustomPath && !_isLocating && Install?.Source != IperfSource.Custom;
+    public string CustomPathWarning => HasCustomPathWarning
+        ? $"Benutzerdefinierter Pfad wurde nicht gefunden ({main.Settings.CustomIperfPath}). Es wird stattdessen die automatische Suche verwendet."
+        : "";
 
     public string VersionText => Install is null ? "nicht installiert" : Install.Version?.ToString() ?? Install.VersionText;
     public string PathText => Install?.ExePath ?? "–";
@@ -85,10 +112,13 @@ public sealed class IperfVm(MainVm main) : ObservableObject
 
     internal void OnRunningChanged() => OnPropertyChanged(nameof(CanInstall));
 
+    void OnBusyChanged() =>
+        OnPropertyChanged(nameof(IsBusy), nameof(ProgressIndeterminate), nameof(CanInstall), nameof(CanCheck), nameof(ShowMissingBanner));
+
     public async Task RefreshAsync()
     {
         _isLocating = true;
-        OnPropertyChanged(nameof(HeaderText), nameof(ShowMissingBanner));
+        OnPropertyChanged(nameof(HeaderText), nameof(ShowMissingBanner), nameof(HasCustomPathWarning), nameof(CustomPathWarning));
         try
         {
             Install = await Task.Run(() => IperfLocator.LocateAsync(main.Settings.CustomIperfPath, CancellationToken.None));
@@ -96,7 +126,7 @@ public sealed class IperfVm(MainVm main) : ObservableObject
         finally
         {
             _isLocating = false;
-            OnPropertyChanged(nameof(HeaderText), nameof(ShowMissingBanner), nameof(HasCustomPath));
+            OnPropertyChanged(nameof(HeaderText), nameof(ShowMissingBanner), nameof(HasCustomPath), nameof(HasCustomPathWarning), nameof(CustomPathWarning));
         }
     }
 
@@ -104,20 +134,31 @@ public sealed class IperfVm(MainVm main) : ObservableObject
     public async Task CheckAsync(bool silent)
     {
         if (IsBusy) return;
-        IsBusy = true;
+        IsChecking = true;
+        _cts = new CancellationTokenSource();
+        var token = _cts.Token;
         StatusText = "Suche nach neuer iperf3-Version …";
         try
         {
-            Latest = await IperfUpdater.GetLatestAsync(CancellationToken.None);
+            Latest = await IperfUpdater.GetLatestAsync(token);
             StatusText = UpdateAvailable
                 ? (Install is null ? $"iperf3 {Latest.Version} kann installiert werden." : $"Update auf {Latest.Version} verfügbar.")
                 : "iperf3 ist aktuell.";
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            StatusText = "Update-Prüfung abgebrochen.";
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or InvalidOperationException or InvalidDataException or System.Text.Json.JsonException)
         {
             StatusText = (silent ? "Update-Prüfung nicht möglich: " : "Fehler: ") + Describe(ex);
         }
-        finally { IsBusy = false; }
+        finally
+        {
+            IsChecking = false;
+            _cts?.Dispose();
+            _cts = null;
+        }
     }
 
     /// <returns>Fehlermeldung oder null.</returns>
@@ -129,16 +170,18 @@ public sealed class IperfVm(MainVm main) : ObservableObject
         {
             await CheckAsync(silent: false);
             if (Latest is null) return StatusText;
+            if (main.AnyRunning) return "Bitte zuerst laufende Tests und den Server beenden.";
         }
         var release = Latest;
-        IsBusy = true;
+        IsInstalling = true;
         Progress = 0;
         _cts = new CancellationTokenSource();
+        var token = _cts.Token;
         StatusText = $"Lade iperf3 {release.Version} herunter …";
         try
         {
             var progress = new Progress<double>(p => Progress = p);
-            await Task.Run(() => IperfUpdater.InstallAsync(release, progress, _cts.Token));
+            await Task.Run(() => IperfUpdater.InstallAsync(release, progress, token));
             StatusText = $"iperf3 {release.Version} wurde installiert (SHA-256 geprüft).";
             await RefreshAsync();
             if (Install?.Source == IperfSource.Custom)
@@ -157,29 +200,43 @@ public sealed class IperfVm(MainVm main) : ObservableObject
         }
         finally
         {
-            IsBusy = false;
+            IsInstalling = false;
             Progress = 0;
-            _cts.Dispose();
+            _cts?.Dispose();
             _cts = null;
         }
     }
 
-    public void CancelInstall() => _cts?.Cancel();
-
-    public async Task SetCustomPathAsync(string? path)
+    public void CancelInstall()
     {
+        try { _cts?.Cancel(); } catch (ObjectDisposedException) { }
+    }
+
+    public async Task<string?> SetCustomPathAsync(string? path)
+    {
+        if (main.AnyRunning) return "Bitte zuerst laufende Tests und den Server beenden.";
+        if (IsBusy) return "Bitte warten, bis die aktuelle Aktion abgeschlossen ist.";
         main.Settings.CustomIperfPath = string.IsNullOrWhiteSpace(path) ? null : path;
         main.SaveSettings();
         await RefreshAsync();
         StatusText = Install is null ? "" : $"Verwende {Install.ExePath}";
+        return null;
     }
 
-    public void OpenFolder()
+    public string? OpenFolder()
     {
         var dir = Install is not null ? Path.GetDirectoryName(Install.ExePath) : IperfLocator.DataDir;
-        if (dir is null) return;
-        Directory.CreateDirectory(dir);
-        Process.Start(new ProcessStartInfo("explorer.exe") { ArgumentList = { dir }, UseShellExecute = false });
+        if (string.IsNullOrEmpty(dir)) return null;
+        try
+        {
+            Directory.CreateDirectory(dir);
+            Process.Start(new ProcessStartInfo("explorer.exe") { ArgumentList = { dir }, UseShellExecute = false });
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception or InvalidOperationException)
+        {
+            return "Ordner konnte nicht geöffnet werden: " + ex.Message;
+        }
     }
 
     static string Describe(Exception ex) => ex switch

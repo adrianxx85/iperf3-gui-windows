@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Text.RegularExpressions;
 
@@ -37,8 +38,12 @@ internal static partial class IperfLocator
     public static string BundledDir => Path.Combine(AppContext.BaseDirectory, "iperf3");
     public static string BundledExe => Path.Combine(BundledDir, "iperf3.exe");
 
-    /// <summary>Alle iperf3.exe, die zur GUI gehören (für die Firewall-Regel).</summary>
-    public static IEnumerable<string> OwnExecutables() => new[] { ManagedExe, BundledExe }.Where(File.Exists);
+    /// <summary>Alle iperf3.exe-Pfade, die zur GUI gehören (für die Firewall-Regel – inkl. zukünftiger Update-Kopie).</summary>
+    public static IEnumerable<string> OwnExecutables()
+    {
+        yield return ManagedExe;
+        if (File.Exists(BundledExe)) yield return BundledExe;
+    }
 
     /// <summary>
     /// Reihenfolge: benutzerdefinierter Pfad, dann die neuere von aktualisierter und mitgelieferter Kopie, zuletzt PATH.
@@ -125,23 +130,29 @@ internal static partial class IperfLocator
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
-                WorkingDirectory = Path.GetDirectoryName(exe)!,
+                WorkingDirectory = Path.GetDirectoryName(exe) is { Length: > 0 } dir ? dir : Environment.CurrentDirectory,
             };
             start.ArgumentList.Add("--version");
             using var process = Process.Start(start) ?? throw new InvalidOperationException("Start fehlgeschlagen.");
             ChildProcessJob.Add(process);
-            var stdout = process.StandardOutput.ReadToEndAsync(token);
-            var stderr = process.StandardError.ReadToEndAsync(token);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
             timeout.CancelAfter(TimeSpan.FromSeconds(8));
+            var stdout = process.StandardOutput.ReadToEndAsync(timeout.Token);
+            var stderr = process.StandardError.ReadToEndAsync(timeout.Token);
             try { await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false); }
             catch (OperationCanceledException)
             {
-                try { process.Kill(true); } catch (InvalidOperationException) { }
+                try { process.Kill(true); } catch (InvalidOperationException) { } catch (Win32Exception) { }
                 token.ThrowIfCancellationRequested();
                 return (null, "Keine Antwort von iperf3 --version");
             }
-            var text = (await stdout.ConfigureAwait(false)) + (await stderr.ConfigureAwait(false));
+            string text;
+            try { text = (await stdout.ConfigureAwait(false)) + (await stderr.ConfigureAwait(false)); }
+            catch (OperationCanceledException)
+            {
+                token.ThrowIfCancellationRequested();
+                return (null, "Keine Antwort von iperf3 --version");
+            }
             var firstLine = text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).FirstOrDefault() ?? "";
             return (ParseVersion(text), firstLine);
         }
@@ -157,8 +168,11 @@ internal static partial class IperfLocator
     {
         var m = VersionRegex().Match(text);
         if (!m.Success) return null;
-        return new Version(int.Parse(m.Groups[1].Value), int.Parse(m.Groups[2].Value),
-            m.Groups[3].Success ? int.Parse(m.Groups[3].Value) : 0);
+        if (!int.TryParse(m.Groups[1].Value, out var major) || !int.TryParse(m.Groups[2].Value, out var minor))
+            return null;
+        var build = 0;
+        if (m.Groups[3].Success && !int.TryParse(m.Groups[3].Value, out build)) return null;
+        return new Version(major, minor, build);
     }
 
     [GeneratedRegex(@"iperf\s+(\d+)\.(\d+)(?:\.(\d+))?")]

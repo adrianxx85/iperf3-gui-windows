@@ -2,6 +2,7 @@ using System.IO.Compression;
 using System.Text.Json;
 using Iperf3Gui.Controls;
 using Iperf3Gui.Core;
+using Iperf3Gui.ViewModels;
 
 // Kleine Testsuite ohne NuGet-Abhängigkeiten: dotnet run --project Iperf3Gui.Tests
 var failures = 0;
@@ -74,6 +75,22 @@ Test("interval --bidir mit sum_bidir_reverse", () =>
     Eq(1L, ev.Sample.Retransmits);
 });
 
+Test("interval --bidir UDP nimmt Maximum von Jitter/Verlust und ignoriert negative Retransmits", () =>
+{
+    var p = new JsonStreamParser(false, true);
+    var ev = (IntervalEvent)p.Parse("""{"event":"interval","data":{"sum":{"start":0,"end":1,"bits_per_second":4e8,"retransmits":-1,"jitter_ms":1.5,"lost_percent":2.0,"sender":true},"sum_bidir_reverse":{"start":0,"end":1,"bits_per_second":3e8,"jitter_ms":0.2,"lost_percent":0.5,"sender":false}}}""")!;
+    Eq(null, ev.Sample.Retransmits, "negative Retransmits ignoriert");
+    Near(1.5, ev.Sample.JitterMs, "Max Jitter");
+    Near(2.0, ev.Sample.LostPercent, "Max Verlust");
+});
+
+Test("start-Ereignis klammert IPv6-Adressen ein", () =>
+{
+    var p = new JsonStreamParser(false, false);
+    var ev = (StartEvent)p.Parse("""{"event":"start","data":{"connected":[{"local_host":"::1","local_port":50000,"remote_host":"fe80::1","remote_port":5201}],"test_start":{"protocol":"TCP"}}}""")!;
+    Eq("[::1]:50000 → [fe80::1]:5201", ev.ConnectedTo);
+});
+
 Test("interval UDP Download mit Jitter und Verlust", () =>
 {
     var p = new JsonStreamParser(true, false);
@@ -111,6 +128,15 @@ Test("end UDP (ältere Form nur mit sum)", () =>
     Near(1e6, ev.Summary.UpBps);
     Near(0.05, ev.Summary.JitterMs);
     Near(0.5, ev.Summary.LostPercent);
+});
+
+Test("end UDP liest lost_percent auch ohne jitter_ms", () =>
+{
+    var p = new JsonStreamParser(false, false);
+    var ev = (EndEvent)p.Parse("""{"event":"end","data":{"sum_received":{"bits_per_second":2e6,"lost_percent":1.25}}}""")!;
+    Near(2e6, ev.Summary.UpBps);
+    Eq(null, ev.Summary.JitterMs);
+    Near(1.25, ev.Summary.LostPercent);
 });
 
 Test("end -R TCP zählt als Download", () =>
@@ -168,10 +194,16 @@ Test("Validierung lehnt Unsinn ab", () =>
     Eq(false, new ClientOptions { Host = "" }.Validate() is null, "leerer Host");
     Eq(false, new ClientOptions { Host = "-s" }.Validate() is null, "Host als Option");
     Eq(false, new ClientOptions { Host = "a b" }.Validate() is null, "Host mit Leerzeichen");
+    Eq(false, new ClientOptions { Host = "https://server" }.Validate() is null, "Host mit /");
+    Eq(false, new ClientOptions { Host = @"\\server" }.Validate() is null, "Host mit \\");
     Eq(false, new ClientOptions { Host = "h", Port = 0 }.Validate() is null, "Port 0");
     Eq(false, new ClientOptions { Host = "h", Bitrate = "schnell" }.Validate() is null, "Bitrate");
     Eq(false, new ClientOptions { Host = "h", ExtraArgs = "--logfile x.txt" }.Validate() is null, "--logfile");
     Eq(false, new ClientOptions { Host = "h", ExtraArgs = "-J" }.Validate() is null, "-J");
+    Eq(false, new ClientOptions { Host = "h", ExtraArgs = "-4J" }.Validate() is null, "gebündelt -4J");
+    Eq(false, new ClientOptions { Host = "h", ExtraArgs = "-uD" }.Validate() is null, "gebündelt -uD");
+    Eq(false, new ClientOptions { Host = "h", ExtraArgs = "-c1.2.3.4" }.Validate() is null, "angehängt -c");
+    Eq(null, new ClientOptions { Host = "h", ExtraArgs = "-Ftest.bin -l1400 -S0x10" }.Validate(), "Wert-Optionen mit s erlaubt");
     Eq(false, new ClientOptions { Host = "h", ExtraArgs = "\"offen" }.Validate() is null, "Anführungszeichen");
     Eq(null, new ClientOptions { Host = "fe80::1%12", Bitrate = "1.5G/100" }.Validate(), "IPv6 + Burst");
 });
@@ -231,7 +263,7 @@ Test("version.json lesen", () =>
     finally { Directory.Delete(dir, true); }
 });
 
-const string Digest ="e6e4121d5bff91d13a07dc84c7cadf222cca93a5adcec3df21a03ca384604962";
+const string Digest = "e6e4121d5bff91d13a07dc84c7cadf222cca93a5adcec3df21a03ca384604962";
 string ReleaseJson(string tag = "3.22.1", string? digest = "sha256:" + Digest, bool prerelease = false, string? url = null) => JsonSerializer.Serialize(new
 {
     tag_name = tag,
@@ -257,12 +289,20 @@ Test("Release-JSON: richtiges Paket und Prüfsumme", () =>
     Eq("https://github.com/ar51an/iperf3-win-builds/releases/download/3.22.1/iperf-3.22.1-win64.zip", r.Download.AbsoluteUri);
 });
 
-Test("Release-JSON: ohne Digest, Vorabversion oder fremde URL abgelehnt", () =>
+Test("Release-JSON: ohne Digest, Vorabversion, fehlende Felder oder fremde URL abgelehnt", () =>
 {
     Throws<InvalidDataException>(() => IperfUpdater.ParseRelease(ReleaseJson(digest: null)));
     Throws<InvalidDataException>(() => IperfUpdater.ParseRelease(ReleaseJson(digest: "md5:abc")));
     Throws<InvalidDataException>(() => IperfUpdater.ParseRelease(ReleaseJson(prerelease: true)));
     Throws<InvalidDataException>(() => IperfUpdater.ParseRelease(ReleaseJson(url: "https://evil.example/iperf.zip")));
+    Throws<InvalidDataException>(() => IperfUpdater.ParseRelease("{}"));
+    Throws<InvalidDataException>(() => IperfUpdater.ParseRelease("""{"draft":false,"prerelease":false,"tag_name":"3.22.1"}"""));
+});
+
+Test("Version-Parsing schützt vor Überlauf", () =>
+{
+    Eq(null, IperfLocator.ParseVersion("iperf 999999999999999.1.0"));
+    Eq(null, IperfUpdater.ParseTag("999999999999999.1.0"));
 });
 
 Test("ZIP entpacken: nur exe/dll, keine Pfade", () =>
@@ -294,18 +334,36 @@ Test("ZIP entpacken: nur exe/dll, keine Pfade", () =>
         var noExe = Path.Combine(dir, "n.zip");
         using (var zip = ZipFile.Open(noExe, ZipArchiveMode.Create)) zip.CreateEntry("cygwin1.dll");
         Throws<InvalidDataException>(() => IperfUpdater.Extract(noExe, Path.Combine(dir, "out2")));
+
+        // Ein einzelner Unterordner im Archiv wird flach entpackt
+        var subZip = Path.Combine(dir, "sub.zip");
+        using (var zip = ZipFile.Open(subZip, ZipArchiveMode.Create))
+        {
+            using (var w = new StreamWriter(zip.CreateEntry("iperf-3.22/iperf3.exe").Open())) w.Write("exe");
+            using (var w = new StreamWriter(zip.CreateEntry("iperf-3.22/cygwin1.dll").Open())) w.Write("dll");
+        }
+        var subTarget = Path.Combine(dir, "out-sub");
+        IperfUpdater.Extract(subZip, subTarget);
+        Eq("cygwin1.dll,iperf3.exe", string.Join(',', Directory.GetFiles(subTarget).Select(Path.GetFileName).OrderBy(f => f)));
     }
     finally { Directory.Delete(dir, true); }
 });
 
 Console.WriteLine("Sonstiges");
 
-Test("Formatierung Bitrate", () =>
+Test("Formatierung Bitrate, HostPort und Sondernummern", () =>
 {
     Eq("–", Format.Bitrate(null));
+    Eq("–", Format.Bitrate(double.NaN));
+    Eq("–", Format.Bitrate(double.PositiveInfinity));
+    Eq("–", Format.Percent(double.NaN));
+    Eq("–", Format.Milliseconds(double.PositiveInfinity));
     Eq(941.ToString() + " Mbit/s", Format.Bitrate(941_234_567));
     Eq((1.5).ToString("0.00") + " Gbit/s", Format.Bitrate(1.5e9));
     Eq("0,00 bit/s".Replace(",", System.Globalization.CultureInfo.CurrentCulture.NumberFormat.NumberDecimalSeparator), Format.Bitrate(0));
+    Eq("10.0.0.1:5201", Format.HostPort("10.0.0.1", 5201));
+    Eq("[::1]:5201", Format.HostPort("::1", 5201));
+    Eq("[fe80::1%12]:5201", Format.HostPort("fe80::1%12", 5201));
 });
 
 Test("Diagramm-Achse", () =>
@@ -313,6 +371,8 @@ Test("Diagramm-Achse", () =>
     Eq((1000.0, 200.0), ThroughputChart.NiceScale(941, 5));
     Eq((10.0, 1.0), ThroughputChart.NiceScale(10, 10));
     Eq((1.25e9, 2.5e8), ThroughputChart.NiceScale(1.08e9, 5));
+    Eq(true, ThroughputChart.NiceScale(0, 5).Step > 0, "max=0");
+    Eq(true, ThroughputChart.NiceScale(double.NaN, 0).Step > 0, "NaN / ticks=0");
     var sep = System.Globalization.CultureInfo.CurrentCulture.NumberFormat.NumberDecimalSeparator;
     var label = Format.AxisBitrate(1.25e9, 2.5e8);
     Eq("0", label(0));
@@ -323,10 +383,81 @@ Test("Diagramm-Achse", () =>
     Eq($"0{sep}5 Mbit/s", Format.AxisBitrate(2.5e6, 5e5)(5e5));
 });
 
-Test("Befehlszeile zerlegen", () =>
+Test("Befehlszeile zerlegen und zusammensetzen", () =>
 {
     Eq(true, ArgumentRules.TrySplit("  -l 1400  --title \"a b\" \"\" ", out var t));
     Eq("-l|1400|--title|a b|", string.Join('|', t));
+    Eq(true, ArgumentRules.TrySplit("--title \"a \\\"b\\\"\"", out var escaped));
+    Eq("--title|a \"b\"", string.Join('|', escaped));
+    Eq("iperf3 --title \"a \\\"b\\\"\" \"c:\\dir name\\\\\"", ArgumentRules.Join(["--title", "a \"b\"", @"c:\dir name\"]));
+});
+
+Test("Firewall-Pfadprüfung", () =>
+{
+    Eq(false, Firewall.IsValidElevatedPath("iperf3.exe"), "relativ");
+    Eq(false, Firewall.IsValidElevatedPath(@"C:\Windows\System32\cmd.exe"), "falscher Name");
+    Eq(false, Firewall.IsValidElevatedPath(@"C:\NichtVorhanden\iperf3.exe"), "nicht existent & kein Managed-Pfad");
+    Eq(true, Firewall.IsValidElevatedPath(@"C:\Users\Test\AppData\Local\Iperf3Gui\iperf3\iperf3.exe"), "zukünftiger Managed-Pfad erlaubt");
+    var dir = Path.Combine(Path.GetTempPath(), "iperf3gui-fw-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try
+    {
+        var fakeExe = Path.Combine(dir, "iperf3.exe");
+        File.WriteAllText(fakeExe, "");
+        Eq(true, Firewall.IsValidElevatedPath(fakeExe), "existierende iperf3.exe");
+    }
+    finally { Directory.Delete(dir, true); }
+});
+
+Test("IperfProcess wartet auf vollständiges stdout/stderr-EOF", () =>
+{
+    var outLines = new System.Collections.Concurrent.ConcurrentQueue<string>();
+    var errLines = new System.Collections.Concurrent.ConcurrentQueue<string>();
+    var cmd = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+    using var p = IperfProcess.Start(cmd, ["/c", "for /L %i in (1,1,20) do @echo out-%i & echo err-%i 1>&2"],
+        outLines.Enqueue, errLines.Enqueue);
+    var exit = p.Completion.GetAwaiter().GetResult();
+    Eq(0, exit, "ExitCode");
+    Eq(20, outLines.Count, "alle 20 stdout-Zeilen angekommen");
+    Eq(20, errLines.Count, "alle 20 stderr-Zeilen angekommen");
+});
+
+Test("Storage & CSV-Export", () =>
+{
+    var settings = JsonSerializer.Deserialize<AppSettings>("""{"Client":null,"Server":null,"RecentHosts":null}""")!;
+    settings.Normalize();
+    Eq(true, settings.Client is not null && settings.Server is not null && settings.RecentHosts is not null, "Normalize");
+
+    var dir = Path.Combine(Path.GetTempPath(), "iperf3gui-csv-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try
+    {
+        var csv = Path.Combine(dir, "out.csv");
+        var res = new TestResult
+        {
+            Timestamp = DateTimeOffset.Parse("2026-12-04T12:00:00Z"),
+            Options = new ClientOptions { Host = "::1", Port = 5201 },
+            Command = "iperf3 -c ::1 -p 5201 -t 10",
+            Intervals = [new IntervalSample(0, 1, 1e8, null, 2, null, null, false)],
+        };
+        Eq("[::1]:5201", res.Title);
+        HistoryVm.ExportCsv(res, csv);
+        var lines = File.ReadAllLines(csv);
+        Eq(4, lines.Length, "CSV-Zeilen");
+        Eq(true, lines[2].StartsWith("Start (s);Ende (s);"), "CSV-Header");
+        Eq(true, lines[3].Contains(";2;"), "CSV-Retransmits");
+    }
+    finally { Directory.Delete(dir, true); }
+});
+
+Test("ServerVm-Ausgaberegex", () =>
+{
+    Eq("5201", ServerVm.ListeningRegex().Match("Server listening on 5201 (test #1)").Groups[1].Value);
+    Eq("192.168.1.5", ServerVm.AcceptedRegex().Match("Accepted connection from 192.168.1.5, port 54321").Groups[1].Value);
+    var sum = ServerVm.SummaryRegex().Match("[SUM]   0.00-10.00  sec  1.10 GBytes   941 Mbits/sec                  receiver");
+    Eq(true, sum.Success);
+    Eq("941 Mbits/sec", sum.Groups[1].Value);
+    Eq("receiver", sum.Groups[2].Value);
 });
 
 // Echter Download von GitHub – nur auf Wunsch: dotnet run --project Iperf3Gui.Tests -- --online

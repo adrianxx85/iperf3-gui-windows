@@ -14,7 +14,19 @@ public sealed class AppSettings
 
     static string FilePath => Path.Combine(IperfLocator.DataDir, "settings.json");
 
-    public static AppSettings Load() => JsonStore.Load<AppSettings>(FilePath) ?? new AppSettings();
+    public static AppSettings Load()
+    {
+        var s = JsonStore.Load<AppSettings>(FilePath) ?? new AppSettings();
+        s.Normalize();
+        return s;
+    }
+
+    internal void Normalize()
+    {
+        Client ??= new ClientOptions();
+        Server ??= new ServerOptions();
+        RecentHosts = (RecentHosts ?? []).Where(h => !string.IsNullOrWhiteSpace(h)).Take(8).ToList();
+    }
 
     public void Save() => JsonStore.Save(FilePath, this);
 
@@ -48,7 +60,7 @@ public sealed class TestResult
     public List<IntervalSample> Intervals { get; set; } = [];
 
     [JsonIgnore] public string WhenText => Timestamp.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss");
-    [JsonIgnore] public string Title => $"{Options.Host}:{Options.Port}";
+    [JsonIgnore] public string Title => Format.HostPort(Options.Host, Options.Port);
     [JsonIgnore] public string ModeText
     {
         get
@@ -80,7 +92,20 @@ public static class HistoryStore
 
     static string FilePath => Path.Combine(IperfLocator.DataDir, "history.json");
 
-    public static List<TestResult> Load() => JsonStore.Load<List<TestResult>>(FilePath) ?? [];
+    public static List<TestResult> Load()
+    {
+        var items = JsonStore.Load<List<TestResult>>(FilePath) ?? [];
+        var clean = new List<TestResult>(items.Count);
+        foreach (var item in items)
+        {
+            if (item is null) continue;
+            item.Options ??= new ClientOptions();
+            item.Command ??= "";
+            item.Intervals ??= [];
+            clean.Add(item);
+        }
+        return clean;
+    }
 
     public static void Save(IEnumerable<TestResult> items) => JsonStore.Save(FilePath, items.Take(MaxEntries).ToList());
 }
@@ -104,13 +129,22 @@ internal static class JsonStore
 
     public static void Save<T>(string path, T value)
     {
+        string? tmp = null;
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            var tmp = path + ".tmp";
+            tmp = $"{path}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
             File.WriteAllText(tmp, JsonSerializer.Serialize(value, Options));
             File.Move(tmp, path, overwrite: true);
+            tmp = null;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        finally
+        {
+            if (tmp is not null)
+            {
+                try { File.Delete(tmp); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
+        }
     }
 }

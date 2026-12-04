@@ -16,7 +16,7 @@ public sealed class ThroughputChart : FrameworkElement
 
     public static readonly DependencyProperty DurationHintProperty = DependencyProperty.Register(
         nameof(DurationHint), typeof(double), typeof(ThroughputChart),
-        new FrameworkPropertyMetadata(0.0, FrameworkPropertyMetadataOptions.AffectsRender));
+        new FrameworkPropertyMetadata(0.0, FrameworkPropertyMetadataOptions.AffectsRender, OnDataInvalidated));
 
     public static readonly DependencyProperty EmptyTextProperty = DependencyProperty.Register(
         nameof(EmptyText), typeof(string), typeof(ThroughputChart),
@@ -45,6 +45,7 @@ public sealed class ThroughputChart : FrameworkElement
     static readonly Brush StrongText = Freeze(new SolidColorBrush(Color.FromRgb(0xE6, 0xE8, 0xEE)));
     static readonly Pen GridPen = Freeze(new Pen(Freeze(new SolidColorBrush(Color.FromRgb(0x2A, 0x2F, 0x3A))), 1));
     static readonly Pen HoverPen = Freeze(new Pen(Freeze(new SolidColorBrush(Color.FromArgb(0x80, 0xE6, 0xE8, 0xEE))), 1) { DashStyle = DashStyles.Dash });
+    static readonly Pen HoverDotPen = Freeze(new Pen(Brushes.White, 1.5));
     static readonly Color UpColor = Color.FromRgb(0x4F, 0x8C, 0xFF);
     static readonly Color DownColor = Color.FromRgb(0x3D, 0xD6, 0x8C);
     static readonly Brush UpBrush = Freeze(new SolidColorBrush(UpColor));
@@ -57,12 +58,27 @@ public sealed class ThroughputChart : FrameworkElement
     static readonly Typeface Font = new("Segoe UI");
     static readonly Typeface MonoFont = new("Cascadia Mono, Consolas");
 
+    sealed record SeriesGeometry(StreamGeometry? Area, StreamGeometry? Line, Point? SinglePoint);
+    sealed record RenderCache(
+        double Width, double Height, double Dip,
+        List<IntervalSample> Samples, bool HasUp, bool HasDown,
+        Rect Plot, double XMax, double YMax,
+        List<(double Py, FormattedText Label)> YTicks,
+        List<(double Px, FormattedText Label)> XTicks,
+        RectangleGeometry Clip,
+        SeriesGeometry? DownSeries,
+        SeriesGeometry? UpSeries);
+
     Point? _mouse;
+    RenderCache? _cache;
+    INotifyCollectionChanged? _subscribed;
 
     public ThroughputChart()
     {
         SnapsToDevicePixels = true;
         ClipToBounds = true;
+        Loaded += (_, _) => Subscribe(Samples as INotifyCollectionChanged);
+        Unloaded += (_, _) => Unsubscribe();
     }
 
     static T Freeze<T>(T f) where T : Freezable { f.Freeze(); return f; }
@@ -73,11 +89,36 @@ public sealed class ThroughputChart : FrameworkElement
     static void OnSamplesChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         var chart = (ThroughputChart)d;
-        if (e.OldValue is INotifyCollectionChanged oldList) oldList.CollectionChanged -= chart.OnCollectionChanged;
-        if (e.NewValue is INotifyCollectionChanged newList) newList.CollectionChanged += chart.OnCollectionChanged;
+        chart.Subscribe(e.NewValue as INotifyCollectionChanged);
+        chart._cache = null;
     }
 
-    void OnCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e) => InvalidateVisual();
+    static void OnDataInvalidated(DependencyObject d, DependencyPropertyChangedEventArgs e) =>
+        ((ThroughputChart)d)._cache = null;
+
+    void Subscribe(INotifyCollectionChanged? list)
+    {
+        if (ReferenceEquals(_subscribed, list)) return;
+        Unsubscribe();
+        if (list is not null)
+        {
+            list.CollectionChanged += OnCollectionChanged;
+            _subscribed = list;
+        }
+    }
+
+    void Unsubscribe()
+    {
+        if (_subscribed is null) return;
+        _subscribed.CollectionChanged -= OnCollectionChanged;
+        _subscribed = null;
+    }
+
+    void OnCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        _cache = null;
+        InvalidateVisual();
+    }
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
@@ -91,6 +132,51 @@ public sealed class ThroughputChart : FrameworkElement
         InvalidateVisual();
     }
 
+    RenderCache BuildCache(double w, double h, double dip)
+    {
+        var samples = Samples?.ToList() ?? [];
+        var hasUp = samples.Any(s => s.UpBps is double v && double.IsFinite(v));
+        var hasDown = samples.Any(s => s.DownBps is double v && double.IsFinite(v));
+
+        double maxValue = 0;
+        foreach (var s in samples)
+        {
+            if (s.UpBps is double u && double.IsFinite(u) && u > maxValue) maxValue = u;
+            if (s.DownBps is double d && double.IsFinite(d) && d > maxValue) maxValue = d;
+        }
+        var (yMax, yStep) = NiceScale(maxValue <= 0 ? 1e8 : maxValue * 1.08, 5);
+
+        var lastEnd = samples.Count > 0 && double.IsFinite(samples[^1].End) ? samples[^1].End : 0;
+        var hint = double.IsFinite(DurationHint) ? DurationHint : 0;
+        var (xMax, xStep) = NiceScale(Math.Max(Math.Max(hint, lastEnd), 1), 10);
+
+        // Y-Labels einmalig berechnen und wiederverwenden
+        var yLabel = Format.AxisBitrate(yMax, yStep);
+        var rawYTicks = new List<(double Value, FormattedText Label)>();
+        double labelWidth = 0;
+        for (var y = 0.0; y <= yMax + yStep / 2; y += yStep)
+        {
+            var label = Text(yLabel(y), 11, TextBrush, dip);
+            labelWidth = Math.Max(labelWidth, label.Width);
+            rawYTicks.Add((y, label));
+        }
+
+        var plot = new Rect(labelWidth + 14, 28, Math.Max(10, w - labelWidth - 28), Math.Max(10, h - 28 - 24));
+        double X(double t) => plot.Left + t / xMax * plot.Width;
+        double Y(double v) => plot.Bottom - v / yMax * plot.Height;
+
+        var yTicks = rawYTicks.Select(t => (Math.Round(Y(t.Value)) + 0.5, t.Label)).ToList();
+        var xTicks = new List<(double Px, FormattedText Label)>();
+        for (var x = 0.0; x <= xMax + xStep / 2; x += xStep)
+            xTicks.Add((X(x), Text(x.ToString("0.#", CultureInfo.CurrentCulture) + " s", 11, TextBrush, dip)));
+
+        var clip = Freeze(new RectangleGeometry(new Rect(plot.Left, plot.Top - 4, plot.Width + 4, plot.Height + 4)));
+        var downSeries = hasDown ? BuildSeries(samples, s => s.DownBps, X, Y, plot.Bottom) : null;
+        var upSeries = hasUp ? BuildSeries(samples, s => s.UpBps, X, Y, plot.Bottom) : null;
+
+        return new RenderCache(w, h, dip, samples, hasUp, hasDown, plot, xMax, yMax, yTicks, xTicks, clip, downSeries, upSeries);
+    }
+
     protected override void OnRender(DrawingContext dc)
     {
         double w = ActualWidth, h = ActualHeight;
@@ -98,59 +184,42 @@ public sealed class ThroughputChart : FrameworkElement
         if (w < 80 || h < 60) return;
         var dip = VisualTreeHelper.GetDpi(this).PixelsPerDip;
 
-        var samples = Samples?.ToList() ?? [];
-        var hasUp = samples.Any(s => s.UpBps is not null);
-        var hasDown = samples.Any(s => s.DownBps is not null);
+        var cache = _cache;
+        if (cache is null || Math.Abs(cache.Width - w) > 0.1 || Math.Abs(cache.Height - h) > 0.1 || Math.Abs(cache.Dip - dip) > 1e-4)
+            _cache = cache = BuildCache(w, h, dip);
 
-        double maxValue = 0;
-        foreach (var s in samples) maxValue = Math.Max(maxValue, Math.Max(s.UpBps ?? 0, s.DownBps ?? 0));
-        var (yMax, yStep) = NiceScale(maxValue <= 0 ? 1e8 : maxValue * 1.08, 5);
-
-        var lastEnd = samples.Count > 0 ? samples[^1].End : 0;
-        var (xMax, xStep) = NiceScale(Math.Max(Math.Max(DurationHint, lastEnd), 1), 10);
-
-        // Platz für die Y-Beschriftung ermitteln
-        var yLabel = Format.AxisBitrate(yMax, yStep);
-        double labelWidth = 0;
-        for (var y = 0.0; y <= yMax + yStep / 2; y += yStep)
-            labelWidth = Math.Max(labelWidth, Text(yLabel(y), 11, TextBrush, dip).Width);
-        var plot = new Rect(labelWidth + 14, 28, Math.Max(10, w - labelWidth - 28), Math.Max(10, h - 28 - 24));
-
-        double X(double t) => plot.Left + t / xMax * plot.Width;
-        double Y(double v) => plot.Bottom - v / yMax * plot.Height;
-
-        for (var y = 0.0; y <= yMax + yStep / 2; y += yStep)
+        var plot = cache.Plot;
+        foreach (var (py, label) in cache.YTicks)
         {
-            var py = Math.Round(Y(y)) + 0.5;
             dc.DrawLine(GridPen, new Point(plot.Left, py), new Point(plot.Right, py));
-            var label = Text(yLabel(y), 11, TextBrush, dip);
             dc.DrawText(label, new Point(plot.Left - 8 - label.Width, py - label.Height / 2));
         }
-        for (var x = 0.0; x <= xMax + xStep / 2; x += xStep)
-        {
-            var label = Text(x.ToString("0.#", CultureInfo.CurrentCulture) + " s", 11, TextBrush, dip);
-            var px = X(x);
+        foreach (var (px, label) in cache.XTicks)
             dc.DrawText(label, new Point(Math.Min(px - label.Width / 2, w - label.Width - 2), plot.Bottom + 6));
-        }
 
         // Legende
         var lx = plot.Left;
-        if (hasUp || samples.Count == 0) lx = Legend(dc, lx, "Upload (Client → Server)", UpBrush, dip);
-        if (hasDown || samples.Count == 0) Legend(dc, lx, "Download (Server → Client)", DownBrush, dip);
+        if (cache.HasUp || cache.Samples.Count == 0) lx = Legend(dc, lx, "Upload (Client → Server)", UpBrush, dip);
+        if (cache.HasDown || cache.Samples.Count == 0) Legend(dc, lx, "Download (Server → Client)", DownBrush, dip);
 
-        if (samples.Count == 0)
+        if (cache.Samples.Count == 0)
         {
             var empty = Text(EmptyText, 13, TextBrush, dip);
             dc.DrawText(empty, new Point(plot.Left + (plot.Width - empty.Width) / 2, plot.Top + (plot.Height - empty.Height) / 2));
             return;
         }
 
-        dc.PushClip(new RectangleGeometry(new Rect(plot.Left, plot.Top - 4, plot.Width + 4, plot.Height + 4)));
-        if (hasDown) Series(dc, samples, s => s.DownBps, DownPen, DownFill, X, Y, plot.Bottom);
-        if (hasUp) Series(dc, samples, s => s.UpBps, UpPen, UpFill, X, Y, plot.Bottom);
+        dc.PushClip(cache.Clip);
+        if (cache.DownSeries is not null) DrawSeries(dc, cache.DownSeries, DownPen, DownFill);
+        if (cache.UpSeries is not null) DrawSeries(dc, cache.UpSeries, UpPen, UpFill);
         dc.Pop();
 
-        if (_mouse is Point m && plot.Contains(m)) Hover(dc, samples, m, plot, X, Y, dip);
+        if (_mouse is Point m && plot.Contains(m))
+        {
+            double X(double t) => plot.Left + t / cache.XMax * plot.Width;
+            double Y(double v) => plot.Bottom - v / cache.YMax * plot.Height;
+            Hover(dc, cache.Samples, m, plot, X, Y, dip);
+        }
     }
 
     double Legend(DrawingContext dc, double x, string text, Brush brush, double dip)
@@ -161,17 +230,13 @@ public sealed class ThroughputChart : FrameworkElement
         return x + 15 + t.Width + 18;
     }
 
-    static void Series(DrawingContext dc, List<IntervalSample> samples, Func<IntervalSample, double?> value, Pen pen, Brush fill,
+    static SeriesGeometry? BuildSeries(List<IntervalSample> samples, Func<IntervalSample, double?> value,
         Func<double, double> x, Func<double, double> y, double bottom)
     {
-        var points = samples.Where(s => value(s) is not null)
+        var points = samples.Where(s => value(s) is double v && double.IsFinite(v))
             .Select(s => new Point(x((s.Start + s.End) / 2), y(value(s)!.Value))).ToList();
-        if (points.Count == 0) return;
-        if (points.Count == 1)
-        {
-            dc.DrawEllipse(pen.Brush, null, points[0], 3.5, 3.5);
-            return;
-        }
+        if (points.Count == 0) return null;
+        if (points.Count == 1) return new SeriesGeometry(null, null, points[0]);
 
         var area = new StreamGeometry();
         using (var ctx = area.Open())
@@ -181,16 +246,26 @@ public sealed class ThroughputChart : FrameworkElement
             ctx.LineTo(new Point(points[^1].X, bottom), false, false);
         }
         area.Freeze();
-        dc.DrawGeometry(fill, null, area);
 
         var line = new StreamGeometry();
         using (var ctx = line.Open())
         {
             ctx.BeginFigure(points[0], false, false);
-            ctx.PolyLineTo(points.Skip(1).ToList(), true, true);
+            ctx.PolyLineTo(points.GetRange(1, points.Count - 1), true, true);
         }
         line.Freeze();
-        dc.DrawGeometry(null, pen, line);
+        return new SeriesGeometry(area, line, null);
+    }
+
+    static void DrawSeries(DrawingContext dc, SeriesGeometry series, Pen pen, Brush fill)
+    {
+        if (series.SinglePoint is Point p)
+        {
+            dc.DrawEllipse(pen.Brush, null, p, 3.5, 3.5);
+            return;
+        }
+        if (series.Area is not null) dc.DrawGeometry(fill, null, series.Area);
+        if (series.Line is not null) dc.DrawGeometry(null, pen, series.Line);
     }
 
     static void Hover(DrawingContext dc, List<IntervalSample> samples, Point m, Rect plot,
@@ -199,8 +274,8 @@ public sealed class ThroughputChart : FrameworkElement
         var nearest = samples.MinBy(s => Math.Abs(x((s.Start + s.End) / 2) - m.X))!;
         var px = x((nearest.Start + nearest.End) / 2);
         dc.DrawLine(HoverPen, new Point(px, plot.Top), new Point(px, plot.Bottom));
-        if (nearest.UpBps is double up) dc.DrawEllipse(UpBrush, new Pen(Brushes.White, 1.5), new Point(px, y(up)), 4, 4);
-        if (nearest.DownBps is double down) dc.DrawEllipse(DownBrush, new Pen(Brushes.White, 1.5), new Point(px, y(down)), 4, 4);
+        if (nearest.UpBps is double up && double.IsFinite(up)) dc.DrawEllipse(UpBrush, HoverDotPen, new Point(px, y(up)), 4, 4);
+        if (nearest.DownBps is double down && double.IsFinite(down)) dc.DrawEllipse(DownBrush, HoverDotPen, new Point(px, y(down)), 4, 4);
 
         var lines = new List<(string Text, Brush Brush)>
         {
@@ -215,7 +290,7 @@ public sealed class ThroughputChart : FrameworkElement
         var texts = lines.Select(l => Text(l.Text, 12, l.Brush, dip, mono: true)).ToList();
         var bw = texts.Max(t => t.Width) + 20;
         var bh = texts.Sum(t => t.Height) + 14;
-        var bx = px + 12 + bw > plot.Right ? px - 12 - bw : px + 12;
+        var bx = px + 12 + bw > plot.Right ? Math.Max(plot.Left, px - 12 - bw) : px + 12;
         var by = Math.Clamp(m.Y - bh / 2, plot.Top, Math.Max(plot.Top, plot.Bottom - bh));
         dc.DrawRoundedRectangle(TooltipBg, GridPen, new Rect(bx, by, bw, bh), 6, 6);
         var ty = by + 7;
@@ -232,6 +307,8 @@ public sealed class ThroughputChart : FrameworkElement
     /// <summary>Achse mit „runden“ Schritten (1, 2, 2,5, 5 × 10^n).</summary>
     internal static (double Max, double Step) NiceScale(double max, int ticks)
     {
+        if (!double.IsFinite(max) || max <= 0) max = 1;
+        if (ticks <= 0) ticks = 1;
         var raw = max / ticks;
         var magnitude = Math.Pow(10, Math.Floor(Math.Log10(raw)));
         var normalized = raw / magnitude;

@@ -156,8 +156,16 @@ internal static class ArgumentRules
         "-J", "--json", "--json-stream", "--logfile", "-D", "--daemon", "-s", "--server", "-c", "--client", "-h", "--help", "-v", "--version",
     };
 
+    static readonly HashSet<char> ForbiddenShortFlags = ['J', 'D', 's', 'c', 'h', 'v'];
+    // Kurzoptionen ohne eigenen Wert, die mit nachfolgenden Kurzoptionen gebündelt werden können (z. B. -4J)
+    static readonly HashSet<char> BooleanShortFlags = ['4', '6', 'u', 'R', '1', 'd', 'V', 'Z', 'N'];
+    static readonly char[] ForbiddenHostChars = ['"', '/', '\\', '?', '*', '<', '>', '|'];
+
     public static bool IsHost(string value) =>
-        value.Length is > 0 and <= 253 && !value.StartsWith('-') && !value.Any(char.IsWhiteSpace) && !value.Contains('"');
+        value.Length is > 0 and <= 253 &&
+        !value.StartsWith('-') &&
+        !value.Any(c => char.IsWhiteSpace(c) || char.IsControl(c)) &&
+        value.IndexOfAny(ForbiddenHostChars) < 0;
 
     public static void AddIpVersion(List<string> a, IpVersion v)
     {
@@ -172,18 +180,35 @@ internal static class ArgumentRules
         {
             var name = t.Split('=')[0];
             if (Forbidden.Contains(name)) return $"Zusätzliche Argumente: \"{name}\" wird von der GUI selbst gesteuert.";
+            if (name.Length > 1 && name[0] == '-' && name[1] != '-')
+            {
+                for (var i = 1; i < name.Length; i++)
+                {
+                    if (ForbiddenShortFlags.Contains(name[i]))
+                        return $"Zusätzliche Argumente: \"-{name[i]}\" wird von der GUI selbst gesteuert.";
+                    if (!BooleanShortFlags.Contains(name[i])) break;
+                }
+            }
         }
         return null;
     }
 
-    /// <summary>Teilt eine Befehlszeile an Leerzeichen; "…" fasst Teile mit Leerzeichen zusammen.</summary>
+    /// <summary>Teilt eine Befehlszeile an Leerzeichen; "…" fasst Teile zusammen, \" wird innerhalb von Anführungszeichen als " gelesen.</summary>
     public static bool TrySplit(string text, out List<string> tokens)
     {
         tokens = [];
         var current = new StringBuilder();
         bool inQuotes = false, hasToken = false;
-        foreach (var ch in text)
+        for (var i = 0; i < text.Length; i++)
         {
+            var ch = text[i];
+            if (ch == '\\' && i + 1 < text.Length && text[i + 1] == '"')
+            {
+                current.Append('"');
+                hasToken = true;
+                i++;
+                continue;
+            }
             if (ch == '"') { inQuotes = !inQuotes; hasToken = true; continue; }
             if (char.IsWhiteSpace(ch) && !inQuotes)
             {
@@ -199,7 +224,28 @@ internal static class ArgumentRules
     }
 
     public static string Join(IEnumerable<string> args) =>
-        "iperf3 " + string.Join(' ', args.Select(a => a.Length == 0 || a.Any(c => char.IsWhiteSpace(c) || c == '"')
-            ? "\"" + a.Replace("\"", "\\\"") + "\""
-            : a));
+        "iperf3 " + string.Join(' ', args.Select(QuoteArg));
+
+    static string QuoteArg(string a)
+    {
+        if (a.Length > 0 && !a.Any(c => char.IsWhiteSpace(c) || c == '"')) return a;
+        var sb = new StringBuilder("\"");
+        var backslashes = 0;
+        foreach (var ch in a)
+        {
+            if (ch == '\\') { backslashes++; continue; }
+            if (ch == '"')
+            {
+                sb.Append('\\', backslashes * 2 + 1);
+                sb.Append('"');
+                backslashes = 0;
+                continue;
+            }
+            if (backslashes > 0) { sb.Append('\\', backslashes); backslashes = 0; }
+            sb.Append(ch);
+        }
+        if (backslashes > 0) sb.Append('\\', backslashes * 2);
+        sb.Append('"');
+        return sb.ToString();
+    }
 }

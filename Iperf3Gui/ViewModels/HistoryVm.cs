@@ -7,6 +7,8 @@ namespace Iperf3Gui.ViewModels;
 
 public sealed class HistoryVm : ObservableObject
 {
+    readonly object _saveLock = new();
+    Task _saveTask = Task.CompletedTask;
     TestResult? _selected;
 
     public HistoryVm()
@@ -57,7 +59,21 @@ public sealed class HistoryVm : ObservableObject
         Save();
     }
 
-    void Save() => HistoryStore.Save(Items);
+    void Save()
+    {
+        var snapshot = Items.Take(HistoryStore.MaxEntries).ToList();
+        lock (_saveLock)
+        {
+            _saveTask = _saveTask.ContinueWith(_ => HistoryStore.Save(snapshot), TaskScheduler.Default);
+        }
+    }
+
+    public void FlushSave()
+    {
+        Task pending;
+        lock (_saveLock) pending = _saveTask;
+        try { pending.Wait(TimeSpan.FromSeconds(5)); } catch (AggregateException) { }
+    }
 
     /// <summary>CSV mit Semikolon und lokalem Dezimaltrennzeichen – öffnet sich in deutschem Excel direkt korrekt.</summary>
     public static void ExportCsv(TestResult r, string path)

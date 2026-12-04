@@ -6,6 +6,8 @@ namespace Iperf3Gui;
 
 public partial class App : Application
 {
+    bool _handlingException;
+
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
@@ -23,9 +25,19 @@ public partial class App : Application
         window.Show();
     }
 
-    static void OnUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
+    void OnUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
     {
-        MessageBox.Show(e.Exception.Message, "iperf3 GUI – unerwarteter Fehler", MessageBoxButton.OK, MessageBoxImage.Error);
-        e.Handled = true;
+        if (_handlingException || e.Exception is OutOfMemoryException or StackOverflowException)
+            return;
+        _handlingException = true;
+        try
+        {
+            MessageBox.Show(e.Exception.Message, "iperf3 GUI – unerwarteter Fehler", MessageBoxButton.OK, MessageBoxImage.Error);
+            e.Handled = true;
+        }
+        finally
+        {
+            _handlingException = false;
+        }
     }
 }

@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
 using System.Windows.Navigation;
 using Iperf3Gui.Core;
 using Iperf3Gui.ViewModels;
@@ -53,10 +54,32 @@ public partial class MainWindow : Window
 
     static void AppendLog(TextBox box, string line)
     {
-        if (box.Text.Length > MaxLogChars) box.Text = box.Text[^(MaxLogChars / 2)..];
         var atEnd = box.VerticalOffset + box.ViewportHeight >= box.ExtentHeight - 4;
+        if (box.Text.Length > MaxLogChars) box.Text = box.Text[^(MaxLogChars / 2)..];
         box.AppendText(line + Environment.NewLine);
         if (atEnd) box.ScrollToEnd();
+    }
+
+    static bool HasValidationError(DependencyObject root)
+    {
+        if (Validation.GetHasError(root)) return true;
+        var count = VisualTreeHelper.GetChildrenCount(root);
+        for (var i = 0; i < count; i++)
+        {
+            if (HasValidationError(VisualTreeHelper.GetChild(root, i))) return true;
+        }
+        return false;
+    }
+
+    static string SanitizeFileName(string name)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        var chars = name.ToCharArray();
+        for (var i = 0; i < chars.Length; i++)
+        {
+            if (Array.IndexOf(invalid, chars[i]) >= 0) chars[i] = '_';
+        }
+        return new string(chars);
     }
 
     void ShowError(string message) =>
@@ -68,6 +91,11 @@ public partial class MainWindow : Window
     {
         // Ausstehende Eingaben in Textfeldern übernehmen (Enter löst IsDefault aus)
         (Keyboard.FocusedElement as TextBox)?.GetBindingExpression(TextBox.TextProperty)?.UpdateSource();
+        if (HasValidationError(ClientForm))
+        {
+            ShowError("Bitte gültige Zahlenwerte in allen rot markierten Feldern eingeben.");
+            return;
+        }
         if (_vm.Client.Start() is string error) ShowError(error);
     }
 
@@ -80,19 +108,25 @@ public partial class MainWindow : Window
 
     void CopyClientCommand_Click(object sender, RoutedEventArgs e) => CopyText(_vm.Client.CommandPreview);
     void CopyClientLog_Click(object sender, RoutedEventArgs e) => CopyText(ClientLog.Text);
-    void ClearClientLog_Click(object sender, RoutedEventArgs e) => ClientLog.Clear();
+    void ClearClientLog_Click(object sender, RoutedEventArgs e) => _vm.Client.ClearLog();
 
     // ---------------- Server ----------------
 
     void ServerStart_Click(object sender, RoutedEventArgs e)
     {
+        (Keyboard.FocusedElement as TextBox)?.GetBindingExpression(TextBox.TextProperty)?.UpdateSource();
+        if (HasValidationError(ServerForm))
+        {
+            ShowError("Bitte eine gültige Portnummer eingeben.");
+            return;
+        }
         if (_vm.Server.Start() is string error) ShowError(error);
     }
 
     void ServerStop_Click(object sender, RoutedEventArgs e) => _vm.Server.Stop();
     void RefreshAddresses_Click(object sender, RoutedEventArgs e) => _vm.Server.RefreshAddresses();
     void CopyServerLog_Click(object sender, RoutedEventArgs e) => CopyText(ServerLog.Text);
-    void ClearServerLog_Click(object sender, RoutedEventArgs e) => ServerLog.Clear();
+    void ClearServerLog_Click(object sender, RoutedEventArgs e) => _vm.Server.ClearLog();
 
     async void Firewall_Click(object sender, RoutedEventArgs e)
     {
@@ -116,7 +150,7 @@ public partial class MainWindow : Window
         var dialog = new SaveFileDialog
         {
             Filter = "CSV-Datei (*.csv)|*.csv",
-            FileName = $"iperf3_{r.Options.Host.Replace(':', '_')}_{r.Timestamp.ToLocalTime():yyyy-MM-dd_HH-mm-ss}.csv",
+            FileName = $"iperf3_{SanitizeFileName(r.Options.Host)}_{r.Timestamp.ToLocalTime():yyyy-MM-dd_HH-mm-ss}.csv",
         };
         if (dialog.ShowDialog(this) != true) return;
         try { HistoryVm.ExportCsv(r, dialog.FileName); }
@@ -142,7 +176,7 @@ public partial class MainWindow : Window
 
     // ---------------- iperf3 ----------------
 
-    void VersionPill_Click(object sender, MouseButtonEventArgs e) => Tabs.SelectedItem = IperfTab;
+    void VersionPill_Click(object sender, RoutedEventArgs e) => Tabs.SelectedItem = IperfTab;
 
     async void CheckIperf_Click(object sender, RoutedEventArgs e) => await _vm.Iperf.CheckAsync(silent: false);
 
@@ -153,7 +187,10 @@ public partial class MainWindow : Window
 
     void CancelInstall_Click(object sender, RoutedEventArgs e) => _vm.Iperf.CancelInstall();
 
-    void OpenIperfFolder_Click(object sender, RoutedEventArgs e) => _vm.Iperf.OpenFolder();
+    void OpenIperfFolder_Click(object sender, RoutedEventArgs e)
+    {
+        if (_vm.Iperf.OpenFolder() is string error) ShowError(error);
+    }
 
     async void ChooseIperf_Click(object sender, RoutedEventArgs e)
     {
@@ -164,14 +201,21 @@ public partial class MainWindow : Window
             ShowError("Bitte eine Datei namens iperf3.exe auswählen.");
             return;
         }
-        await _vm.Iperf.SetCustomPathAsync(dialog.FileName);
+        if (await _vm.Iperf.SetCustomPathAsync(dialog.FileName) is string error) ShowError(error);
     }
 
-    async void ResetIperf_Click(object sender, RoutedEventArgs e) => await _vm.Iperf.SetCustomPathAsync(null);
+    async void ResetIperf_Click(object sender, RoutedEventArgs e)
+    {
+        if (await _vm.Iperf.SetCustomPathAsync(null) is string error) ShowError(error);
+    }
 
     void Hyperlink_RequestNavigate(object sender, RequestNavigateEventArgs e)
     {
-        Process.Start(new ProcessStartInfo(e.Uri.AbsoluteUri) { UseShellExecute = true });
+        try { Process.Start(new ProcessStartInfo(e.Uri.AbsoluteUri) { UseShellExecute = true }); }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
+        {
+            ShowError("Link konnte nicht geöffnet werden: " + ex.Message);
+        }
         e.Handled = true;
     }
 

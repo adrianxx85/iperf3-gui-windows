@@ -13,6 +13,7 @@ public sealed partial class ServerVm : ObservableObject
     readonly MainVm _main;
     IperfProcess? _process;
     string? _lastError;
+    int _firewallCheckSeq;
     bool _isRunning, _firewallBusy, _firewallRuleExists;
     string _statusText = "Gestoppt", _lastClient = "–", _lastResult = "–", _firewallText = "Wird geprüft …";
     IReadOnlyList<string> _addresses = [];
@@ -58,6 +59,7 @@ public sealed partial class ServerVm : ObservableObject
     public string? Start()
     {
         if (IsRunning) return null;
+        if (_main.Iperf.IsInstalling) return "iperf3 wird gerade aktualisiert. Bitte kurz warten.";
         var install = _main.Iperf.Install;
         if (install is null) return "iperf3 ist nicht installiert. Bitte im Reiter „iperf3“ herunterladen.";
         if (Options.Validate() is string invalid) return invalid;
@@ -82,7 +84,7 @@ public sealed partial class ServerVm : ObservableObject
         }
         IsRunning = true;
         StatusText = $"Startet auf Port {Options.Port} …";
-        _ = WatchAsync(_process);
+        _ = WatchAsync(_process, dispatcher);
         return null;
     }
 
@@ -90,12 +92,22 @@ public sealed partial class ServerVm : ObservableObject
 
     public void ClearLog() => LogCleared?.Invoke();
 
-    async Task WatchAsync(IperfProcess process)
+    async Task WatchAsync(IperfProcess process, Dispatcher dispatcher)
     {
         int code;
         try { code = await process.Completion; }
         catch (Exception) { code = -1; }
-        await Application.Current.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle);
+        if (dispatcher.HasShutdownStarted)
+        {
+            process.Dispose();
+            return;
+        }
+        try { await dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle); }
+        catch (TaskCanceledException)
+        {
+            process.Dispose();
+            return;
+        }
         _process = null;
         process.Dispose();
         IsRunning = false;
@@ -109,7 +121,7 @@ public sealed partial class ServerVm : ObservableObject
     {
         if (line.Trim().Length == 0) return;
         Log(line);
-        if (isError || line.Contains("error", StringComparison.OrdinalIgnoreCase))
+        if (isError || line.TrimStart().StartsWith("iperf3: error", StringComparison.OrdinalIgnoreCase))
         {
             _lastError = line.Replace("iperf3: ", "").Trim();
             if (isError) StatusText = "Fehler: " + _lastError;
@@ -149,6 +161,7 @@ public sealed partial class ServerVm : ObservableObject
 
     public async Task CheckFirewallAsync()
     {
+        var seq = ++_firewallCheckSeq;
         var exe = _main.Iperf.Install?.ExePath;
         if (exe is null)
         {
@@ -156,8 +169,10 @@ public sealed partial class ServerVm : ObservableObject
             FirewallText = "iperf3 ist noch nicht installiert.";
             return;
         }
-        FirewallRuleExists = await Task.Run(() => Firewall.RuleCovers(exe));
-        FirewallText = FirewallRuleExists
+        var exists = await Task.Run(() => Firewall.RuleCovers(exe));
+        if (seq != _firewallCheckSeq) return;
+        FirewallRuleExists = exists;
+        FirewallText = exists
             ? $"Regel „{Firewall.RuleName}“ gibt die verwendete iperf3.exe frei."
             : "Keine Firewall-Regel für die verwendete iperf3.exe. Ohne Regel fragt Windows beim ersten Serverstart nach.";
     }
@@ -185,11 +200,11 @@ public sealed partial class ServerVm : ObservableObject
     void Log(string line) => LogLine?.Invoke(line);
 
     [GeneratedRegex(@"Server listening on (\d+)")]
-    private static partial Regex ListeningRegex();
+    internal static partial Regex ListeningRegex();
 
     [GeneratedRegex(@"Accepted connection from ([^,]+), port (\d+)")]
-    private static partial Regex AcceptedRegex();
+    internal static partial Regex AcceptedRegex();
 
     [GeneratedRegex(@"(\d+(?:[.,]\d+)?\s+[KMGT]?bits/sec).*\b(sender|receiver)\s*$")]
-    private static partial Regex SummaryRegex();
+    internal static partial Regex SummaryRegex();
 }

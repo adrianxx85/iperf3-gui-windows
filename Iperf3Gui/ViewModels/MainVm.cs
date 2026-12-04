@@ -45,8 +45,10 @@ public sealed class MainVm : ObservableObject
 
     public void Shutdown()
     {
+        Iperf.CancelInstall();
         Client.Stop();
         Server.Stop();
+        History.FlushSave();
         SaveSettings();
     }
 }

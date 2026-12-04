@@ -71,11 +71,11 @@ public sealed class JsonStreamParser(bool reverse, bool bidir)
                 if (Num(ts, "bidir") is double b) Bidir = b != 0;
             }
             if (start.TryGetProperty("connecting_to", out var ct) && ct.ValueKind == JsonValueKind.Object)
-                connected = $"{Str(ct, "host")}:{Num(ct, "port")}";
+                connected = Format.HostPort(Str(ct, "host"), (int?)Num(ct, "port"));
             if (start.TryGetProperty("connected", out var conns) && conns.ValueKind == JsonValueKind.Array && conns.GetArrayLength() > 0)
             {
                 var c = conns[0];
-                connected = $"{Str(c, "local_host")}:{Num(c, "local_port")} → {Str(c, "remote_host")}:{Num(c, "remote_port")}";
+                connected = $"{Format.HostPort(Str(c, "local_host"), (int?)Num(c, "local_port"))} → {Format.HostPort(Str(c, "remote_host"), (int?)Num(c, "remote_port"))}";
             }
             version = Str(start, "version");
         }
@@ -108,9 +108,9 @@ public sealed class JsonStreamParser(bool reverse, bool bidir)
         {
             var bps = Num(s, "bits_per_second");
             if (isUp) up = bps; else down = bps;
-            if (Num(s, "retransmits") is double r) retr = (retr ?? 0) + (long)r;
-            if (Num(s, "jitter_ms") is double j) jitter = j;
-            if (Num(s, "lost_percent") is double l) lost = l;
+            if (Num(s, "retransmits") is double r && r >= 0) retr = (retr ?? 0) + (long)r;
+            if (Num(s, "jitter_ms") is double j) jitter = jitter is null ? j : Math.Max(jitter.Value, j);
+            if (Num(s, "lost_percent") is double l) lost = lost is null ? l : Math.Max(lost.Value, l);
         }
     }
 
@@ -137,13 +137,14 @@ public sealed class JsonStreamParser(bool reverse, bool bidir)
             // Durchsatz zählt beim Empfänger; UDP liefert in älteren Versionen nur "sum"
             var bps = (received is JsonElement r ? Num(r, "bits_per_second") : null) ?? (udpSum is JsonElement u ? Num(u, "bits_per_second") : null);
             if (isUp) up = bps; else down = bps;
-            if (sent is JsonElement s && Num(s, "retransmits") is double rt) retr = (retr ?? 0) + (long)rt;
+            if (sent is JsonElement s && Num(s, "retransmits") is double rt && rt >= 0) retr = (retr ?? 0) + (long)rt;
             foreach (var candidate in new[] { received, udpSum })
             {
-                if (candidate is not JsonElement c || Num(c, "jitter_ms") is not double j) continue;
-                jitter = jitter is null ? j : Math.Max(jitter.Value, j);
-                if (Num(c, "lost_percent") is double l) lost = lost is null ? l : Math.Max(lost.Value, l);
-                break;
+                if (candidate is not JsonElement c) continue;
+                var found = false;
+                if (Num(c, "jitter_ms") is double j) { jitter = jitter is null ? j : Math.Max(jitter.Value, j); found = true; }
+                if (Num(c, "lost_percent") is double l) { lost = lost is null ? l : Math.Max(lost.Value, l); found = true; }
+                if (found) break;
             }
         }
     }
